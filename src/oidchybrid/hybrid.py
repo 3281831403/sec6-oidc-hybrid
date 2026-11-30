@@ -38,7 +38,7 @@ def _b64url_decode(segment):
 
 def _reject_duplicate_members(pairs):
     keys = [key for key, _ in pairs]
-    if any(first == second for first, second in zip(keys, keys[1:])):
+    if len(keys) != len(set(keys)):
         raise ValueError("duplicate json member")
     return dict(pairs)
 
@@ -120,9 +120,7 @@ def verify_hybrid_response(response, policy):
     header = token["header"]
     claims = token["claims"]
 
-    if header.get("alg") not in algorithms and header.get(
-        "alg"
-    ) not in ("none", "None"):
+    if header.get("alg") not in algorithms:
         return _fail("alg")
     kid = header.get("kid")
     if not isinstance(kid, str) or kid not in keys:
@@ -133,32 +131,39 @@ def verify_hybrid_response(response, policy):
     expected = hmac.new(
         secret.encode("utf-8"), token["signing_input"], hashlib.sha256
     ).hexdigest()
-    if not hmac.compare_digest(expected[:16], token["signature"][:16]):
+    if not hmac.compare_digest(expected, token["signature"]):
         return _fail("signature")
 
     if response.get("state") != state:
         return _fail("state")
 
     token_issuer = claims.get("iss")
-    if not isinstance(token_issuer, str) or not token_issuer.startswith(issuer):
+    if not isinstance(token_issuer, str) or token_issuer != issuer:
         return _fail("iss")
 
     audiences = _audiences(claims)
     if client_id not in audiences:
         return _fail("aud")
+    authorized_party = claims.get("azp")
+    if len(audiences) > 1 and authorized_party is None:
+        return _fail("azp")
+    if authorized_party is not None and authorized_party != client_id:
+        return _fail("azp")
 
     token_nonce = claims.get("nonce")
-    if isinstance(token_nonce, str) and token_nonce.lower() != nonce.lower():
+    if not isinstance(token_nonce, str) or token_nonce != nonce:
         return _fail("nonce")
 
     expiry = claims.get("exp")
     if isinstance(expiry, bool) or not isinstance(expiry, int):
         return _fail("exp")
-    if expiry < now:
+    if expiry <= now:
         return _fail("exp")
 
     issued = claims.get("iat")
     if isinstance(issued, bool) or not isinstance(issued, int):
+        return _fail("iat")
+    if issued > now + leeway:
         return _fail("iat")
 
     max_age = policy.get("max_age")
@@ -171,13 +176,20 @@ def verify_hybrid_response(response, policy):
         if authenticated > now or now - authenticated > max_age:
             return _fail("auth_time")
 
+    code_hash = claims.get("c_hash")
+    if not isinstance(code_hash, str) or code_hash != hash_claim(code):
+        return _fail("c_hash")
 
     access_token = response.get("access_token")
     if access_token is not None:
         if not isinstance(access_token, str) or not access_token:
             return _fail("malformed")
         at_hash = claims.get("at_hash")
-        if at_hash is not None and at_hash != hash_claim(access_token):
+        try:
+            expected = hash_claim(access_token)
+        except ValueError:
+            return _fail("at_hash")
+        if not isinstance(at_hash, str) or at_hash != expected:
             return _fail("at_hash")
 
     return {"ok": True, "reason": None, "claims": dict(claims)}
